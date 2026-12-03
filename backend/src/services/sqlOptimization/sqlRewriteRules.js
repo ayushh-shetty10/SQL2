@@ -144,7 +144,11 @@ const orEqualityToIn = (originalSql, findings) => {
 };
 
 const redundantDistinctRemoval = (originalSql, distinctMetadata) => {
-  if (!distinctMetadata?.supported) {
+  if (
+    !distinctMetadata?.supported
+    || !Array.isArray(distinctMetadata.primaryKeyColumns)
+    || distinctMetadata.primaryKeyColumns.length === 0
+  ) {
     return {
       applied: false,
       skippedReason: distinctMetadata?.reason || "Redundant DISTINCT removal requires confirmed primary-key metadata.",

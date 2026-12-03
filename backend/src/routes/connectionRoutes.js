@@ -7,6 +7,7 @@ const queryPlanController = require("../controllers/queryPlanController");
 const sqlAnalysisController = require("../controllers/sqlAnalysisController");
 const sqlOptimizationController = require("../controllers/sqlOptimizationController");
 const queryComparisonController = require("../controllers/queryComparisonController");
+const indexAdvisorController = require("../controllers/indexAdvisorController");
 
 const router = express.Router();
 
@@ -25,6 +26,7 @@ router.post("/:id/query/plan", queryPlanController.getPlan);
 router.post("/:id/query/analyze", sqlAnalysisController.analyze);
 router.post("/:id/query/optimize", sqlOptimizationController.optimize);
 router.post("/:id/query/compare", queryComparisonController.compare);
+router.post("/:id/query/index-advisor", indexAdvisorController.recommend);
 router.get("/:id", connectionsController.getConnection);
 router.delete("/:id", connectionsController.deleteConnection);
 

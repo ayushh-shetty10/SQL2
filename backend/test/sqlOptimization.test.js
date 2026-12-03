@@ -1,5 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { types } = require("pg");
 const {
   orEqualityToIn,
   redundantDistinctRemoval,
@@ -11,9 +12,18 @@ const {
 } = require("../src/services/sqlOptimization/sqlRewriteEngine");
 const {
   parseSimpleDistinctRelation,
+  getDistinctPrimaryKeyMetadataFromPool,
 } = require("../src/services/sqlOptimization/distinctMetadata");
 
 const orFinding = [{ id: "OR_FILTER_PREDICATE" }];
+
+test("PostgreSQL name arrays are cast to text before pg metadata parsing", () => {
+  const parsedNameArray = types.getTypeParser(1003, "text")("{id}");
+  const parsedTextArray = types.getTypeParser(1009, "text")("{id}");
+
+  assert.equal(typeof parsedNameArray, "string");
+  assert.deepEqual(parsedTextArray, ["id"]);
+});
 
 test("OR equality chains convert to IN for two and multiple values", () => {
   const two = orEqualityToIn("SELECT id FROM users WHERE status = 'active' OR status = 'pending'", orFinding);
@@ -79,9 +89,126 @@ test("DISTINCT removal only applies with explicit supported metadata", () => {
 test("distinct relation parser requires one identifiable base table", () => {
   assert.equal(parseSimpleDistinctRelation("SELECT DISTINCT id FROM users u")?.relationName, "users");
   assert.equal(parseSimpleDistinctRelation("SELECT DISTINCT u.id FROM public.users u")?.schemaName, "public");
+  assert.equal(parseSimpleDistinctRelation("SELECT DISTINCT id FROM users;")?.relationName, "users");
+  assert.equal(parseSimpleDistinctRelation('SELECT DISTINCT "ID" FROM "public"."Users";')?.relationName, "Users");
+  assert.equal(parseSimpleDistinctRelation('SELECT DISTINCT "foo.bar"."ID" FROM "schema.name"."foo.bar";')?.relationName, "foo.bar");
   assert.equal(parseSimpleDistinctRelation("SELECT DISTINCT u.id FROM users u JOIN accounts a ON u.account_id = a.id"), null);
   assert.equal(parseSimpleDistinctRelation("SELECT DISTINCT ON (id) id FROM users"), null);
   assert.equal(parseSimpleDistinctRelation("SELECT DISTINCT id FROM users GROUP BY id"), null);
+});
+
+const resolveDistinctMetadata = (query, primaryKeyColumns = ["id"], rowsOverride) => {
+  let relationReference;
+  let metadataSql;
+  const pool = {
+    async query(sql, values) {
+      metadataSql = sql;
+      relationReference = values[0];
+      return {
+        rows: rowsOverride || [{
+          schema_name: "public",
+          table_name: "users",
+          primary_key_columns: primaryKeyColumns,
+        }],
+      };
+    },
+  };
+  return getDistinctPrimaryKeyMetadataFromPool(pool, query).then((metadata) => ({
+    metadata,
+    relationReference,
+    metadataSql,
+  }));
+};
+
+test("confirmed primary key in the simple users projection removes DISTINCT", async () => {
+  const query = "SELECT DISTINCT id, username, email FROM users;";
+  const { metadata, metadataSql } = await resolveDistinctMetadata(query);
+  const result = optimizeSql(query, [], metadata);
+
+  assert.equal(metadata.supported, true);
+  assert.match(metadataSql, /source_attribute\.attname::text/);
+  assert.equal(result.optimizedQuery, "SELECT id, username, email FROM users");
+  assert.equal(result.appliedTransformations[0].ruleId, "REDUNDANT_DISTINCT_REMOVAL");
+});
+
+test("primary key must be projected and metadata must report a real key", async () => {
+  const omittedKey = await resolveDistinctMetadata("SELECT DISTINCT username FROM users");
+  assert.equal(omittedKey.metadata.supported, false);
+  assert.equal(
+    optimizeSql("SELECT DISTINCT username FROM users", [], omittedKey.metadata).isOptimized,
+    false
+  );
+
+  const noKey = await resolveDistinctMetadata("SELECT DISTINCT id FROM users", [], undefined);
+  assert.equal(noKey.metadata.supported, false);
+  assert.equal(redundantDistinctRemoval(
+    "SELECT DISTINCT id FROM users",
+    { supported: true, primaryKeyColumns: [] }
+  ).applied, false);
+});
+
+test("all composite primary-key columns must be projected", async () => {
+  const complete = await resolveDistinctMetadata(
+    "SELECT DISTINCT tenant_id, user_id, username FROM users",
+    ["tenant_id", "user_id"]
+  );
+  assert.equal(complete.metadata.supported, true);
+
+  const partial = await resolveDistinctMetadata(
+    "SELECT DISTINCT tenant_id, username FROM users",
+    ["tenant_id", "user_id"]
+  );
+  assert.equal(partial.metadata.supported, false);
+});
+
+test("schema-qualified, aliased, and quoted identifiers resolve safely", async () => {
+  const schemaQualified = await resolveDistinctMetadata(
+    "SELECT DISTINCT id FROM public.users;"
+  );
+  assert.equal(schemaQualified.metadata.supported, true);
+  assert.equal(schemaQualified.relationReference, "public.users");
+
+  const aliased = await resolveDistinctMetadata(
+    "SELECT DISTINCT u.id, u.username FROM users AS u;"
+  );
+  assert.equal(aliased.metadata.supported, true);
+
+  const quoted = await resolveDistinctMetadata(
+    'SELECT DISTINCT "ID", "User Name" FROM "public"."Users";',
+    ["ID"]
+  );
+  assert.equal(quoted.metadata.supported, true);
+  assert.equal(quoted.relationReference, '"public"."Users"');
+});
+
+test("missing metadata, joins, aggregates, and ambiguous projections retain DISTINCT", async () => {
+  const unavailable = await resolveDistinctMetadata(
+    "SELECT DISTINCT id FROM users",
+    ["id"],
+    []
+  );
+  assert.equal(unavailable.metadata.supported, false);
+  const unavailableResult = optimizeSql("SELECT DISTINCT id FROM users", [], unavailable.metadata);
+  assert.equal(unavailableResult.optimizedQuery, "SELECT DISTINCT id FROM users");
+  assert.equal(
+    unavailableResult.skippedTransformations.find((item) => item.ruleId === "REDUNDANT_DISTINCT_REMOVAL").reason,
+    unavailable.metadata.reason
+  );
+
+  for (const query of [
+    "SELECT DISTINCT u.id FROM users u JOIN accounts a ON a.id = u.account_id",
+    "SELECT DISTINCT COUNT(*) FROM users",
+    "SELECT DISTINCT id + 1 FROM users",
+    "SELECT DISTINCT other.id, username FROM users u",
+  ]) {
+    const result = await resolveDistinctMetadata(query);
+    assert.equal(result.metadata.supported, false, query);
+    assert.equal(
+      optimizeSql(query, [], result.metadata).optimizedQuery,
+      query,
+      query
+    );
+  }
 });
 
 test("engine is deterministic and preserves original SQL without safe rewrites", () => {

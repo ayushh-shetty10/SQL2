@@ -148,7 +148,9 @@ const getQueryPlan = (userId, connectionId, query, analyze = false) =>
       }
 
       if (error.statusCode) throw error;
-      throw mapPostgresError(error);
+      const mappedError = mapPostgresError(error);
+      mappedError.postgresCode = error.code || null;
+      throw mappedError;
     } finally {
       client.release();
     }

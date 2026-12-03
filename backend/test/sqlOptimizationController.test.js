@@ -34,6 +34,7 @@ test("optimization controller rejects missing query", async () => {
 
 test("optimization controller forwards valid requests", async () => {
   const calls = [];
+  const query = "SELECT DISTINCT id FROM users;";
   sqlOptimizationService.optimizeSqlForConnection = async (...args) => {
     calls.push(args);
     return {
@@ -52,12 +53,13 @@ test("optimization controller forwards valid requests", async () => {
   try {
     const res = createResponse();
     await sqlOptimizationController.optimize(
-      { params: { id: "507f1f77bcf86cd799439011" }, body: { query: "SELECT 1" }, user: { id: "user-1" } },
+      { params: { id: "507f1f77bcf86cd799439011" }, body: { query }, user: { id: "user-1" } },
       res
     );
     assert.equal(res.statusCode, 200);
     assert.equal(calls.length, 1);
     assert.equal(calls[0][0], "user-1");
+    assert.equal(calls[0][2], query);
   } finally {
     sqlOptimizationService.optimizeSqlForConnection = originalOptimize;
   }
